@@ -93,6 +93,7 @@ function setup(config, opts) {
     eq(C.parseAspect('56.25%'), { w: 100, h: 56.25 }, 'aspect percent');
     eq(C.parseAspect(1), { w: 1, h: 1 }, 'aspect number');
     eq(C.parseAspect('wide'), null, 'bad aspect -> null');
+    eq(C.parseAspect('auto'), { w: 16, h: 9, auto: true }, 'aspect auto (16:9 until the first frame)');
     eq([1000, 4000, 125000, 7200000].map(C.fmtAgo), ['just now', '4s ago', '2m ago', '2h ago'], 'ago formatting');
   }
 
@@ -125,6 +126,21 @@ function setup(config, opts) {
     ok(!prev.classList.contains('show'), 'old frame hidden after the crossfade');
     ok($('.summary').textContent.includes('3 cameras') && $('.summary').textContent.includes('1 offline'), 'header summary');
     card.remove();
+  }
+
+  console.log('aspect_ratio auto: tile takes the frame shape');
+  {
+    const { card, tile, finish, w } = setup({ refresh: 1, zoom: false, aspect_ratio: 'auto', cameras: ['camera.front_door'] });
+    const fd = tile('camera.front_door');
+    const img = fd.fader.imgs.find((i) => i.getAttribute('src') === fd.lastUrl);
+    Object.defineProperty(img, 'naturalWidth', { value: 1680 }); Object.defineProperty(img, 'naturalHeight', { value: 1080 });
+    finish(fd);
+    eq([fd.el.style.getPropertyValue('--arw'), fd.el.style.getPropertyValue('--arh')], ['1680', '1080'], 'tile sized to the 1680x1080 frame');
+    const { card: c2, tile: t2, finish: f2 } = setup({ refresh: 1, zoom: false, aspect_ratio: '16:9', cameras: ['camera.front_door'] });
+    const fd2 = t2('camera.front_door');
+    f2(fd2);
+    eq(fd2.el.style.getPropertyValue('--arw'), '', 'fixed aspect: tile not resized');
+    card.remove(); c2.remove();
   }
 
   console.log('visibility gating (document hidden)');
@@ -288,6 +304,32 @@ function setup(config, opts) {
     mock.setState('camera.front_door', undefined, { entity_picture: '/x?token=new' });
     ok(s.stateObj === mock.current.states['camera.front_door'], 'stateObj kept current');
     card.remove();
+  }
+
+  console.log('live tile: a failed still never covers playing video');
+  {
+    const { w, card, tile, finish } = setup({ refresh: 1, live: true, zoom: false, cameras: [{ entity: 'camera.front_door' }] });
+    w.eval(`customElements.define('ha-camera-stream', class extends HTMLElement {})`);
+    card._syncStreams(true); // the stream element was defined after the card started
+    const fd = tile('camera.front_door');
+    const s = fd.stream;
+    ok(s && s.tagName === 'HA-CAMERA-STREAM', 'live tile starts a stream element');
+    finish(fd, 'error');
+    ok(fd.el.classList.contains('offline'), 'still failing before video -> "No signal" (as before)');
+    const v = w.document.createElement('video');
+    Object.defineProperty(v, 'videoWidth', { value: 1280 });
+    Object.defineProperty(v, 'readyState', { value: 4 });
+    s.attachShadow({ mode: 'open' }).append(v);
+    await sleep(1150);
+    ok(fd.liveOn, 'video with frames is detected inside the player');
+    ok(!fd.el.classList.contains('offline') && !fd.el.classList.contains('loading'), 'playing video clears "No signal" and the skeleton');
+    const before = fd.requests;
+    await sleep(1150);
+    eq(fd.requests, before, 'no stills fetched while the video plays');
+    fd.error = false; card._onFail(fd);
+    ok(!fd.el.classList.contains('offline'), 'a late still failure does not cover the video');
+    card.remove();
+    ok(!fd.vidWatch, 'video watcher stopped when the card leaves');
   }
 
   console.log('in-tile zoom');

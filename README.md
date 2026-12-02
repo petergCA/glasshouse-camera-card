@@ -30,6 +30,8 @@ glass, one accent per device type, live data.
 - **Calm offline tiles.** An `unavailable` camera, or one whose snapshots keep failing, shows a
   camera-off icon with "Last seen 12m ago". If a frame was seen before, it stays behind the message,
   blurred and dimmed. A single failed refresh keeps the last frame.
+  A tile whose live video is playing is never marked offline by a failed snapshot, and it fetches
+  no snapshots while the video has frames (the snapshot is only the poster while video connects).
 - **Live view:** tap a tile to open a full-screen-style view (a modal `<dialog>` over a blurred
   backdrop) that plays the camera through Home Assistant's own `<ha-camera-stream>`, which handles
   HLS and WebRTC. It shows the detection badges and has a details button and a close button.

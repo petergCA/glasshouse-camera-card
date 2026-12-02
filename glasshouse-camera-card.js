@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.8.0';
+  const VERSION = '1.14.0';
   /** info_bar: hover - how long a tap keeps the name bar up on touch screens */
   const BAR_MS = 4000;
   const TAG = 'glasshouse-camera-card';
@@ -27,10 +27,22 @@
     const cx = (px - zm.x) / zm.z, cy = (py - zm.y) / zm.z;
     return clampZoom({ z, x: px - cx * z, y: py - cy * z }, W, H);
   }
+  /** Every <video> under root, looking inside shadow roots (players nest them). */
+  function deepVideos(root, out = []) {
+    if (!root || !root.querySelectorAll) return out;
+    if (root.shadowRoot) deepVideos(root.shadowRoot, out);
+    for (const el of root.querySelectorAll('*')) {
+      if (el.tagName === 'VIDEO') out.push(el);
+      if (el.shadowRoot) deepVideos(el.shadowRoot, out);
+    }
+    return out;
+  }
+  const VIDEO_WATCH_MS = 1000;  // how often a live tile checks that its video has frames
   const LOAD_TIMEOUT = 20000;   // a request older than this no longer blocks the next one
   const FAIL_LIMIT = 2;         // consecutive failures (with a frame on screen) before "Offline"
   const SWAP_MS = 460;          // crossfade length
   const LIVE_SNAPSHOT_MS = 2000; // snapshot cadence in the live view when ha-camera-stream is missing
+  const WC_KEEP_MS = 5 * 60 * 1000; // a WebRTC Camera player stays connected this long after the tile leaves the screen
   const DEFAULT_REFRESH = 10;
   const TAP_ACTIONS = new Set(['live', 'more-info', 'none']);
 
@@ -382,6 +394,9 @@
       aspect-ratio: var(--arw, 16) / var(--arh, 9);
       box-shadow: inset 0 0 0 1px rgba(255,255,255,0.06);
     }
+    .tile .wcard { position: absolute; inset: 0; opacity: 0; transition: opacity 300ms ease; }
+    .tile .wcard.on { opacity: 1; }
+    .tile .wcard > * { display: block; width: 100%; height: 100%; }
     .stage ha-camera-stream, .stage .snap { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     .stage ha-camera-stream { --video-max-height: 100%; }
     .stage .frame { object-fit: contain; object-position: 50% 50%; }
@@ -431,6 +446,8 @@
   /** Parse "16:9", "16/9", "4x3", "1.777", 1.5 or "56.25%" into { w, h }. */
   function parseAspect(v) {
     if (v === undefined || v === null || v === '') return { w: 16, h: 9 };
+    // 'auto': each tile takes its camera's own shape from the first frame, so nothing is cropped (Peter, 2026-11-24)
+    if (String(v).trim().toLowerCase() === 'auto') return { w: 16, h: 9, auto: true };
     if (typeof v === 'number' && v > 0) return { w: v, h: 1 };
     const s = String(v).trim();
     let m = s.match(/^(\d+(?:\.\d+)?)\s*[:/x×]\s*(\d+(?:\.\d+)?)$/i);
@@ -567,6 +584,130 @@
 
   /* ------------------------------------------------------------------ card */
 
+  /* ------------------------------------------------------------------ warm pool
+   * Cards with `prewarm: true` (and live_mode webrtc_card) get their WebRTC Camera players started quietly, hidden,
+   * as soon as their dashboard is open on any view. A tile on screen adopts the running player instead of
+   * cold-starting one (no keyframe wait), and hands it back when it leaves. The pool closes 5 minutes after the
+   * dashboard is left.
+   */
+  const WARM_CSS = '.mode, .header, .pictures, .status { display: none !important } ha-card { height: 100%; background: none; border: 0; border-radius: 0; box-shadow: none }'
+    + ' video-rtc, video { width: 100%; height: 100%; object-fit: cover; display: block }';
+  // digital_ptz off: the WebRTC card's own pinch/drag zoom grabbed touch gestures on iPhone and saved the zoom in
+  // localStorage under "webrtc-digital-ptc:undefined" (no `url` in our config), so ONE key zoomed EVERY tile and
+  // survived app restarts (Peter, 2026-11-19). The Glasshouse tile keeps its own pinch-to-zoom.
+  const wcConfig = (entity) => ({ type: 'custom:webrtc-camera', entity, mode: 'webrtc', muted: true, ui: false, background: true, digital_ptz: false, style: WARM_CSS });
+  try { localStorage.removeItem('webrtc-digital-ptc:undefined'); } catch (e) { /* storage blocked */ }
+  function makeWebrtcCard(entity) {
+    const cfg = wcConfig(entity);
+    return window.loadCardHelpers ? window.loadCardHelpers().then((hp) => hp.createCardElement(cfg))
+      : customElements.whenDefined('webrtc-camera').then(() => { const el = document.createElement('webrtc-camera'); el.setConfig(cfg); return el; });
+  }
+  function stopWebrtcCard(card) {
+    try { card.background = false; if (typeof card.ondisconnect === 'function') card.ondisconnect(); } catch (e) { /* already closed */ }
+    card.remove();
+  }
+  const Warm = {
+    path: null, cards: new Map(), box: null, killT: null, starting: false,
+    ha() { const el = document.querySelector('home-assistant'); return el && el.hass; },
+    dashOf(path) { const m = /^\/([^/]+)/.exec(path || ''); return m ? m[1] : null; },
+    holderBox() {
+      if (!this.box || !this.box.isConnected) {
+        this.box = document.createElement('div');
+        this.box.setAttribute('aria-hidden', 'true');
+        // in the DOM (so the players keep decoding) but off-screen and invisible
+        this.box.style.cssText = 'position:fixed;left:-10000px;top:0;width:320px;height:180px;opacity:0;pointer-events:none;overflow:hidden;';
+        document.body.append(this.box);
+      }
+      return this.box;
+    },
+    park(entity, card) {
+      const box = this.holderBox();
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'width:320px;height:180px;';
+      wrap.append(card);
+      box.append(wrap);
+      this.cards.set(entity, { card, adopted: false });
+    },
+    take(entity) {
+      const w = this.cards.get(entity);
+      if (!w || w.adopted) return null;
+      w.adopted = true;
+      const wrap = w.card.parentElement;
+      if (wrap && wrap.parentElement === this.box) wrap.remove();
+      return w.card;
+    },
+    give(entity, card) {
+      const w = this.cards.get(entity);
+      if (!w || w.card !== card) return false;
+      w.adopted = false;
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'width:320px;height:180px;';
+      wrap.append(card);
+      this.holderBox().append(wrap);
+      return true;
+    },
+    async start() {
+      const dash = this.dashOf(location.pathname);
+      if (!dash || this.starting) return;
+      if (this.path === dash && this.cards.size) { clearTimeout(this.killT); this.killT = null; return; }
+      this.starting = true;
+      try {
+        if (this.path && this.path !== dash) this.stopAll();
+        let hass = this.ha();
+        for (let i = 0; !(hass && hass.connection) && i < 40; i++) { await new Promise((r) => setTimeout(r, 250)); hass = this.ha(); }
+        if (!hass || !hass.callWS) return;
+        const conf = await hass.callWS({ type: 'lovelace/config', url_path: dash }).catch(() => null);
+        if (!conf) return;
+        const ents = new Set();
+        const walk = (o) => {
+          if (Array.isArray(o)) { o.forEach(walk); return; }
+          if (!o || typeof o !== 'object') return;
+          if (o.type === `custom:${TAG}` && o.prewarm === true && Array.isArray(o.cameras)) {
+            for (const c of o.cameras) {
+              const mode = c.live_mode || o.live_mode;
+              const live = c.live === undefined ? o.live === true : c.live === true;
+              if (live && mode === 'webrtc_card' && c.entity) ents.add(c.stream || c.entity);
+            }
+          }
+          for (const v of Object.values(o)) if (v && typeof v === 'object') walk(v);
+        };
+        walk(conf);
+        this.path = dash;
+        if (!ents.size) return;
+        await customElements.whenDefined('webrtc-camera');
+        for (const e of ents) {
+          if (this.cards.has(e)) continue;
+          const st = hass.states[e];
+          if (!st || st.state === 'unavailable') continue;
+          const card = await makeWebrtcCard(e).catch(() => null);
+          if (!card || this.path !== dash || this.cards.has(e)) continue;
+          card.hass = hass;
+          this.park(e, card);
+        }
+      } finally { this.starting = false; }
+    },
+    stopAll() {
+      for (const [, w] of this.cards) stopWebrtcCard(w.card);
+      this.cards.clear();
+      if (this.box) { this.box.remove(); this.box = null; }
+      this.path = null;
+    },
+    onNav() {
+      const dash = this.dashOf(location.pathname);
+      if (this.path && dash !== this.path) {
+        clearTimeout(this.killT);
+        this.killT = setTimeout(() => { if (this.dashOf(location.pathname) !== this.path) this.stopAll(); }, WC_KEEP_MS);
+      }
+      this.start();
+    },
+  };
+  if (typeof window !== 'undefined' && !window.__ghCamWarm) {
+    window.__ghCamWarm = Warm;
+    window.addEventListener('location-changed', () => Warm.onNav());
+    window.addEventListener('popstate', () => Warm.onNav());
+    setTimeout(() => Warm.start(), 0);
+  }
+
   class GlasshouseCameraCard extends HTMLElement {
     constructor() {
       super();
@@ -614,6 +755,13 @@
         o.pan = o.pan === undefined ? (config.pan !== false) : o.pan !== false;
         if (o.stream !== undefined && !isEntityId(o.stream)) throw new Error(`${TAG}: cameras[${i}].stream must be a camera entity id`);
         o.liveTile = o.live === undefined ? config.live === true : o.live === true;
+        // live_mode: 'auto' lets HA pick (WebRTC first); 'hls' plays HA's buffered HLS stream instead — a few seconds
+        // behind but smooth for sources whose H.264 WebRTC can't decode cleanly (e.g. Bambu printer cameras)
+        const lm = o.live_mode === undefined ? (config.live_mode || 'auto') : o.live_mode;
+        // 'webrtc_card' embeds AlexxIT's WebRTC Camera card (custom:webrtc-camera) — its player rides out sources that
+        // drop and reconnect (Bambu printers) far better than HA's built-in one
+        if (!['auto', 'hls', 'webrtc_card'].includes(lm)) throw new Error(`${TAG}: live_mode must be auto, hls or webrtc_card`);
+        o.liveMode = lm;
         return o;
       });
       const columns = config.columns === undefined || config.columns === 'auto' ? 'auto' : Number(config.columns);
@@ -621,7 +769,7 @@
         throw new Error(`${TAG}: "columns" must be a whole number from 1 to 6, or "auto"`);
       }
       const aspect = parseAspect(config.aspect_ratio);
-      if (!aspect) throw new Error(`${TAG}: "aspect_ratio" must look like "16:9", "4:3" or "1:1"`);
+      if (!aspect) throw new Error(`${TAG}: "aspect_ratio" must look like "16:9", "4:3", "1:1" or "auto"`);
       let refresh = config.refresh === undefined ? DEFAULT_REFRESH : Number(config.refresh);
       if (!Number.isFinite(refresh) || refresh < 0) throw new Error(`${TAG}: "refresh" must be a number of seconds (0 or more)`);
       if (refresh > 0 && refresh < 1) refresh = 1;
@@ -677,6 +825,7 @@
       for (const t of this._tiles || []) {
         if (!t.stream) continue;
         t.stream.hass = hass;
+        if (t.hls) continue;
         const so = hass.states[t.cam.stream || t.cam.entity];
         if (so && so !== t.stream.stateObj) t.stream.stateObj = so;
       }
@@ -747,7 +896,15 @@
         if (!t.cam.liveTile) continue;
         const st = this._hass && this._hass.states[t.cam.stream || t.cam.entity];
         const want = on && !!Stream && !!st && st.state !== 'unavailable';
-        if (want && !t.stream) {
+        if (want && t.stream && t.wcKill) {
+          clearTimeout(t.wcKill); t.wcKill = null;          // came back while still warm: keep playing
+        } else if (!want && t.stream && t.stream.card !== undefined && t.cam.liveMode === 'webrtc_card') {
+          if (!t.wcKill) t.wcKill = setTimeout(() => this._stopWebrtcCard(t), WC_KEEP_MS);
+        } else if (want && !t.stream && t.cam.liveMode === 'webrtc_card' && customElements.get('webrtc-camera')) {
+          this._startWebrtcCard(t);
+        } else if (want && !t.stream && t.cam.liveMode === 'hls' && customElements.get('ha-hls-player')) {
+          this._startHls(t, st);
+        } else if (want && !t.stream) {
           const s = document.createElement('ha-camera-stream');
           s.className = 'tstream';
           s.hass = this._hass;
@@ -763,15 +920,118 @@
           t.snd.hidden = false;
           this._applySound(t);
           this._applyPos(t);
+          this._watchVideo(t);
         } else if (!want && t.stream) {
+          clearTimeout(t.hlsRetry);
           t.stream.remove();
-          t.stream = null;
+          clearInterval(t.hlsWatch); clearInterval(t.wcWatch); this._unwatchVideo(t);
+          t.stream = null; t.hls = false;
           t.el.classList.remove('streaming');
           t.snd.hidden = true;
           t.sound = false;
           this._applySound(t);
         }
       }
+    }
+
+    /** WebRTC Camera card live tile: the same player the advanced-camera-card uses (no UI, muted, cover) */
+    _startWebrtcCard(t) {
+      const holder = document.createElement('div');
+      holder.className = 'tstream wcard';
+      t.media.append(holder);
+      t.stream = holder; t.hls = true;  // not an ha-camera-stream: never push stateObj into it
+      t.el.classList.add('streaming');
+      holder.card = null;
+      this._watchVideo(t);
+      const ent = t.cam.stream || t.cam.entity;
+      const pool = window.__ghCamWarm;
+      const warm = pool && pool.take(ent);
+      holder.warm = !!warm;
+      // background: the player keeps its connection while hidden or off-DOM, so coming back is instant (we stop it ourselves)
+      const make = warm ? Promise.resolve(warm) : makeWebrtcCard(ent);
+      make.then((card) => {
+        if (t.stream !== holder) return;
+        card.hass = this._hass;
+        holder.append(card);
+        holder.card = card;
+      }).catch(() => {});
+      // keep the snapshot visible until the player has real frames (and again if it stalls)
+      const vids = (root, out) => { if (!root) return out; for (const el of root.querySelectorAll('*')) { if (el.tagName === 'VIDEO') out.push(el); if (el.shadowRoot) vids(el.shadowRoot, out); } return out; };
+      t.wcWatch = setInterval(() => {
+        if (t.stream !== holder) { clearInterval(t.wcWatch); return; }
+        const v = holder.card ? vids(holder.card.shadowRoot || holder.card, []).find((x) => x.videoWidth > 0) : null;
+        holder.classList.toggle('on', !!v && v.readyState >= 2);
+      }, 500);
+      // hass updates reach the inner card through the holder
+      Object.defineProperty(holder, 'hass', { set: (v) => { if (holder.card) holder.card.hass = v; }, get: () => this._hass, configurable: true });
+    }
+
+    /** Close a warm WebRTC Camera player for good (background players never stop on their own). */
+    _stopWebrtcCard(t) {
+      const holder = t.stream;
+      clearTimeout(t.wcKill); t.wcKill = null;
+      clearInterval(t.wcWatch);
+      this._unwatchVideo(t);
+      if (holder && holder.card) {
+        const pool = window.__ghCamWarm;
+        if (!(holder.warm && pool && pool.give(t.cam.stream || t.cam.entity, holder.card))) stopWebrtcCard(holder.card);
+      }
+      if (holder) holder.remove();
+      if (t.stream === holder) {
+        t.stream = null; t.hls = false;
+        t.el.classList.remove('streaming');
+      }
+    }
+
+    /** Watch a live tile's player: once its video has frames, a failed or missing snapshot no longer marks the tile offline. */
+    _watchVideo(t) {
+      clearInterval(t.vidWatch);
+      const s = t.stream;
+      t.vidWatch = setInterval(() => {
+        if (t.stream !== s) { this._unwatchVideo(t); return; }
+        this._setLiveOn(t, deepVideos(s).some((v) => v.videoWidth > 0 && v.readyState >= 2));
+      }, VIDEO_WATCH_MS);
+    }
+
+    _unwatchVideo(t) {
+      clearInterval(t.vidWatch); t.vidWatch = null;
+      this._setLiveOn(t, false);
+    }
+
+    _setLiveOn(t, on) {
+      if (t.liveOn === on) return;
+      t.liveOn = on;
+      if (on) { t.error = false; t.failures = 0; }
+      if (!this._hass) return;
+      this._renderTile(t);
+      this._renderHeader();
+    }
+
+    /** HLS live tile: HA's own ha-hls-player fed the stream URL directly (it can't look the camera up outside HA's panels) */
+    _startHls(t, st) {
+      const s = document.createElement('ha-hls-player');
+      s.className = 'tstream';
+      s.hass = this._hass;
+      s.autoPlay = true; s.muted = !t.sound; s.playsInline = true; s.controls = false; s.fitMode = 'cover';
+      t.media.append(s);
+      t.stream = s; t.hls = true;
+      t.el.classList.add('streaming');
+      this._watchVideo(t);
+      t.snd.hidden = false;
+      this._applySound(t);
+      this._applyPos(t);
+      const load = () => {
+        if (t.stream !== s || !this._hass) return;
+        this._hass.callWS({ type: 'camera/stream', entity_id: t.cam.stream || t.cam.entity })
+          .then((r) => { if (t.stream === s && r && r.url) s.url = this._hass.hassUrl ? this._hass.hassUrl(r.url) : r.url; })
+          .catch(() => { clearTimeout(t.hlsRetry); t.hlsRetry = setTimeout(load, 10000); });
+      };
+      // the player reports a fatal error by rendering ha-alert; fetch a fresh URL and try again
+      t.hlsWatch = setInterval(() => {
+        if (t.stream !== s) { clearInterval(t.hlsWatch); return; }
+        if (s.shadowRoot && s.shadowRoot.querySelector('ha-alert')) { s.url = ''; load(); }
+      }, 15000);
+      load();
     }
 
     /** Mute or unmute a live tile: the stream element, plus any <video> already inside it (players keep their own). */
@@ -805,7 +1065,7 @@
       const now = Date.now();
       const every = this._refreshMs;
       for (const t of this._tiles) {
-        if (t.stream && t.hasFrame) continue; // video is playing; the snapshot is only a fallback poster
+        if (t.stream && (t.hasFrame || t.liveOn)) continue; // video is playing; the snapshot is only a fallback poster
         const due = t.dirty || !t.lastReq || (every > 0 && now - t.lastReq >= every - 250);
         if (due) this._load(t);
       }
@@ -859,7 +1119,7 @@
 
     _onFail(t) {
       t.failures += 1;
-      if (!t.hasFrame || t.failures >= FAIL_LIMIT) t.error = true;
+      if (!t.liveOn && (!t.hasFrame || t.failures >= FAIL_LIMIT)) t.error = true;
       this._renderTile(t);
       this._renderHeader();
     }
@@ -872,7 +1132,7 @@
     /* ------------------------------------------------------------- build */
 
     _teardownTiles() {
-      for (const t of this._tiles) { t.fader.cancel(); clearTimeout(t.holdTimer); }
+      for (const t of this._tiles) { t.fader.cancel(); clearTimeout(t.holdTimer); if (t.cam.liveMode === 'webrtc_card' && t.stream) this._stopWebrtcCard(t); }
       this._tiles = [];
       clearTimeout(this._timer); this._timer = null;
       clearInterval(this._ticker); this._ticker = null;
@@ -926,6 +1186,15 @@
       if (cam.tap_action === 'none') el.classList.add('static');
       const media = h('div', { class: 'media' });
       const fader = new Fader(media);
+      if (this._config.aspect.auto) {
+        // frames are <img>; load doesn't bubble, so listen in the capture phase and size the tile to the frame
+        media.addEventListener('load', (e) => {
+          const im = e.target;
+          if (!im || !im.naturalWidth || !im.naturalHeight) return;
+          el.style.setProperty('--arw', String(im.naturalWidth));
+          el.style.setProperty('--arh', String(im.naturalHeight));
+        }, true);
+      }
       const skel = h('div', { class: 'skel', 'aria-hidden': 'true' }, icon('mdi:cctv'));
       const offIc = h('div', { class: 'off-ic' }, icon('mdi:video-off-outline'));
       const offT = h('div', { class: 'off-t', text: 'Offline' });
@@ -956,7 +1225,7 @@
       const t = {
         cam, el, media, fader, skel, off, offT, offS, live, badgeEls, name, beat, agoText, ago, stream: null, zpill, zm: { z: 1, x: 0, y: 0 }, snd, sound: false,
         st: undefined, dirty: true, lastReq: 0, lastOk: 0, requests: 0, failures: 0,
-        error: false, hasFrame: false, holdTimer: null, held: false, lastUrl: null,
+        error: false, hasFrame: false, liveOn: false, vidWatch: null, holdTimer: null, held: false, lastUrl: null,
       };
       this._bindTile(t);
       return t;
@@ -1219,7 +1488,7 @@
 
     _isOffline(t) {
       const st = this._hass && this._hass.states[t.cam.entity];
-      return !st || st.state === 'unavailable' || t.error;
+      return !st || st.state === 'unavailable' || (t.error && !t.liveOn);
     }
 
     _renderTile(t) {
@@ -1232,7 +1501,7 @@
       t.name.textContent = name;
       el.classList.toggle('has-frame', t.hasFrame);
       el.classList.toggle('offline', offline);
-      el.classList.toggle('loading', !offline && !t.hasFrame);
+      el.classList.toggle('loading', !offline && !t.hasFrame && !t.liveOn);
       const top = dets.length ? dets[0].key : null; // DETECTORS is ordered by importance
       for (const d of DETECTORS) {
         el.classList.toggle(d.key, top === d.key);
@@ -1302,6 +1571,10 @@
     /* --------------------------------------------------------- live view */
 
     _openLive(t) {
+      if (this._config.aspect.auto && this._dlg && t && t.el) {
+        const w = t.el.style.getPropertyValue('--arw'), hh = t.el.style.getPropertyValue('--arh');
+        if (w && hh) { this._dlg.style.setProperty('--arw', w); this._dlg.style.setProperty('--arh', hh); }
+      }
       if (!this._dlg) return;
       this._closeLive(true);
       const dlg = this._dlg;
