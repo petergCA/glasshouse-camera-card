@@ -6,7 +6,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.14.0';
+  const VERSION = '1.17.0';
   /** info_bar: hover - how long a tap keeps the name bar up on touch screens */
   const BAR_MS = 4000;
   const TAG = 'glasshouse-camera-card';
@@ -191,6 +191,23 @@
       box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14); cursor: pointer;
     }
     .zpill ha-icon { --mdc-icon-size: 14px; }
+    .vsw {
+      pointer-events: auto; display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px;
+      background: rgba(10,14,22,0.62); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14);
+    }
+    .vsw[hidden] { display: none; }
+    .sh-vsw { flex: 0 0 auto; margin-right: 4px; }
+    .sh-vsw .vo { height: 28px; padding: 0 12px; font-size: 12px; }
+    .vsw .vo {
+      display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; cursor: pointer;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.01em; color: rgba(233,238,246,0.78); white-space: nowrap;
+      transition: background 160ms ease, color 160ms ease;
+    }
+    .vsw .vo:hover { color: #fff; }
+    .vsw .vo.on { color: #0b0f16; background: rgba(240,244,250,0.92); }
+    .vsw .vo.busy { opacity: 0.7; }
+    .vsw .vo:focus-visible { outline: 2px solid var(--gh-info, #5ab0ff); outline-offset: 1px; }
     .zpill[hidden] { display: none; }
     .tile.static { cursor: default; }
     .tile:not(.static):active { transform: scale(0.99); }
@@ -210,6 +227,14 @@
     }
 
     .media { position: absolute; inset: 0; z-index: 0; }
+    .rotor { position: absolute; inset: 0; }
+    /* quarter turns: the tile takes the rotated shape and the picture box is turned inside it */
+    .tile.rq { aspect-ratio: var(--nh, var(--arh, 9)) / var(--nw, var(--arw, 16)); }
+    .tile.rq .rotor, .stage.rq > .rotor {
+      inset: auto; left: 50%; top: 50%; width: calc(100cqw * var(--nw, var(--arw, 16)) / var(--nh, var(--arh, 9))); height: 100cqw;
+      transform: translate(-50%, -50%) rotate(var(--rot));
+    }
+    .tile.r180 .rotor, .stage.r180 > .rotor { transform: rotate(180deg); }
     .frame {
       position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block;
       object-position: var(--gh-cam-pos, 50% 50%);
@@ -244,6 +269,7 @@
       position: absolute; top: 10px; left: 10px; right: 10px; z-index: 4;
       display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; pointer-events: none;
     }
+    .tl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
     .badges { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
 
     .pill-live {
@@ -336,7 +362,7 @@
     .tile.offline .off { display: flex; }
     .tile.offline.has-frame .off { background: rgba(7,10,16,0.58); }
     .tile.offline .frame { filter: blur(14px) saturate(0.35) brightness(0.6); transform: scale(1.12); }
-    .tile.offline .badges, .tile.offline .pill-live, .tile.offline .ago, .tile.offline .shade-top { display: none; }
+    .tile.offline .badges, .tile.offline .vsw, .tile.offline .pill-live, .tile.offline .ago, .tile.offline .shade-top { display: none; }
     .off-ic {
       width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 6px;
       background: var(--gh-surface-2); color: var(--gh-text-2);
@@ -388,12 +414,17 @@
     .round:hover { background: rgba(255,255,255,0.12); }
     .round:active { transform: scale(0.94); }
     .stage {
-      position: relative; margin: 0 auto; overflow: hidden; background: #000;
+      position: relative; margin: 0 auto; overflow: hidden; background: #000; container-type: inline-size;
       border-radius: var(--gh-radius-sm);
       width: min(100%, calc((100vh - 120px) * var(--arw, 16) / var(--arh, 9)));
       aspect-ratio: var(--arw, 16) / var(--arh, 9);
       box-shadow: inset 0 0 0 1px rgba(255,255,255,0.06);
     }
+    .stage.rq {
+      width: min(100%, calc((100vh - 120px) * var(--nh, var(--arh, 9)) / var(--nw, var(--arw, 16))));
+      aspect-ratio: var(--nh, var(--arh, 9)) / var(--nw, var(--arw, 16));
+    }
+    .stage > .rotor { position: absolute; inset: 0; }
     .tile .wcard { position: absolute; inset: 0; opacity: 0; transition: opacity 300ms ease; }
     .tile .wcard.on { opacity: 1; }
     .tile .wcard > * { display: block; width: 100%; height: 100%; }
@@ -762,6 +793,26 @@
         // drop and reconnect (Bambu printers) far better than HA's built-in one
         if (!['auto', 'hls', 'webrtc_card'].includes(lm)) throw new Error(`${TAG}: live_mode must be auto, hls or webrtc_card`);
         o.liveMode = lm;
+        // view_select: a select entity that switches what the camera shows (e.g. a printer's main / bird's-eye
+        // camera); its options appear as a small switch on the tile
+        if (o.view_select !== undefined && !(isEntityId(o.view_select) && /^(select|input_select)\./.test(o.view_select))) {
+          throw new Error(`${TAG}: cameras[${i}].view_select must be a select or input_select entity id`);
+        }
+        if (o.view_rotate !== undefined) {
+          if (typeof o.view_rotate !== 'object' || o.view_rotate === null || Array.isArray(o.view_rotate)) {
+            throw new Error(`${TAG}: cameras[${i}].view_rotate must map options to degrees`);
+          }
+          const r = {};
+          for (const [k, v] of Object.entries(o.view_rotate)) {
+            const d = ((Number(v) % 360) + 360) % 360;
+            if (![0, 90, 180, 270].includes(d)) throw new Error(`${TAG}: cameras[${i}].view_rotate values must be 90, -90 or 180`);
+            r[k] = d;
+          }
+          o.view_rotate = r;
+        }
+        if (o.view_labels !== undefined && (typeof o.view_labels !== 'object' || o.view_labels === null || Array.isArray(o.view_labels))) {
+          throw new Error(`${TAG}: cameras[${i}].view_labels must map options to labels`);
+        }
         return o;
       });
       const columns = config.columns === undefined || config.columns === 'auto' ? 'auto' : Number(config.columns);
@@ -786,6 +837,7 @@
       for (const c of cameras) {
         this._watch.push(c.entity);
         if (c.stream) this._watch.push(c.stream);
+        if (c.view_select) this._watch.push(c.view_select);
         for (const d of DETECTORS) if (c[d.key]) this._watch.push(c[d.key]);
       }
       this._teardownTiles();
@@ -815,7 +867,8 @@
       if (changed.size) {
         for (const t of this._tiles) {
           const camChanged = changed.has(t.cam.entity);
-          const detChanged = DETECTORS.some((d) => t.cam[d.key] && changed.has(t.cam[d.key]));
+          const detChanged = DETECTORS.some((d) => t.cam[d.key] && changed.has(t.cam[d.key]))
+            || (!!t.cam.view_select && changed.has(t.cam.view_select));
           if (camChanged) this._cameraChanged(t);
           if (camChanged || detChanged) this._renderTile(t);
         }
@@ -914,7 +967,7 @@
           s.allowExoPlayer = false;
           s.fitMode = 'cover';
           if (!t.sound) s.setAttribute('muted', '');
-          t.media.append(s);
+          t.rotor.append(s);
           t.stream = s;
           t.el.classList.add('streaming');
           t.snd.hidden = false;
@@ -938,7 +991,7 @@
     _startWebrtcCard(t) {
       const holder = document.createElement('div');
       holder.className = 'tstream wcard';
-      t.media.append(holder);
+      t.rotor.append(holder);
       t.stream = holder; t.hls = true;  // not an ha-camera-stream: never push stateObj into it
       t.el.classList.add('streaming');
       holder.card = null;
@@ -961,6 +1014,8 @@
         if (t.stream !== holder) { clearInterval(t.wcWatch); return; }
         const v = holder.card ? vids(holder.card.shadowRoot || holder.card, []).find((x) => x.videoWidth > 0) : null;
         holder.classList.toggle('on', !!v && v.readyState >= 2);
+        // the video can change shape (a printer switching cameras) while no new snapshot loads: follow it
+        if (v && v.videoHeight && this._setNatural(t.el, v.videoWidth, v.videoHeight)) this._applyPos(t);
       }, 500);
       // hass updates reach the inner card through the holder
       Object.defineProperty(holder, 'hass', { set: (v) => { if (holder.card) holder.card.hass = v; }, get: () => this._hass, configurable: true });
@@ -1013,7 +1068,7 @@
       s.className = 'tstream';
       s.hass = this._hass;
       s.autoPlay = true; s.muted = !t.sound; s.playsInline = true; s.controls = false; s.fitMode = 'cover';
-      t.media.append(s);
+      t.rotor.append(s);
       t.stream = s; t.hls = true;
       t.el.classList.add('streaming');
       this._watchVideo(t);
@@ -1184,17 +1239,15 @@
     _makeTile(cam) {
       const el = h('button', { class: 'tile loading', type: 'button', 'data-entity': cam.entity });
       if (cam.tap_action === 'none') el.classList.add('static');
-      const media = h('div', { class: 'media' });
-      const fader = new Fader(media);
-      if (this._config.aspect.auto) {
-        // frames are <img>; load doesn't bubble, so listen in the capture phase and size the tile to the frame
-        media.addEventListener('load', (e) => {
-          const im = e.target;
-          if (!im || !im.naturalWidth || !im.naturalHeight) return;
-          el.style.setProperty('--arw', String(im.naturalWidth));
-          el.style.setProperty('--arh', String(im.naturalHeight));
-        }, true);
-      }
+      // rotor sits inside the zoom layer, so zoom and pan stay in screen space while the picture is rotated
+      const rotor = h('div', { class: 'rotor' });
+      const media = h('div', { class: 'media' }, [rotor]);
+      const fader = new Fader(rotor);
+      // frames are <img>; load doesn't bubble, so listen in the capture phase and note the picture's real shape
+      media.addEventListener('load', (e) => {
+        const im = e.target;
+        if (im && im.naturalWidth && im.naturalHeight) this._setNatural(el, im.naturalWidth, im.naturalHeight);
+      }, true);
       const skel = h('div', { class: 'skel', 'aria-hidden': 'true' }, icon('mdi:cctv'));
       const offIc = h('div', { class: 'off-ic' }, icon('mdi:video-off-outline'));
       const offT = h('div', { class: 'off-t', text: 'Offline' });
@@ -1218,12 +1271,13 @@
       const zpill = h('span', { class: 'zpill', role: 'button', tabindex: '0', hidden: true, title: 'Reset zoom', 'aria-label': 'Reset zoom' });
       // sound toggle for live tiles (they start muted); only shown while the tile is streaming
       const snd = h('button', { class: 'snd', type: 'button', hidden: true, 'aria-label': 'Unmute', title: 'Unmute' }, [icon('mdi:volume-off')]);
+      const vsw = h('span', { class: 'vsw', role: 'group', 'aria-label': 'Camera view', hidden: true });
       el.append(media, skel, off, zpill, h('div', { class: 'shade-top' }),
-        h('div', { class: 'top' }, [live, badges]),
+        h('div', { class: 'top' }, [h('span', { class: 'tl' }, [live, vsw]), badges]),
         h('div', { class: 'bottom' }, [name, ago, snd]));
 
       const t = {
-        cam, el, media, fader, skel, off, offT, offS, live, badgeEls, name, beat, agoText, ago, stream: null, zpill, zm: { z: 1, x: 0, y: 0 }, snd, sound: false,
+        cam, el, media, rotor, rot: 0, fader, skel, off, offT, offS, live, vsw, vPending: null, badgeEls, name, beat, agoText, ago, stream: null, zpill, zm: { z: 1, x: 0, y: 0 }, snd, sound: false,
         st: undefined, dirty: true, lastReq: 0, lastOk: 0, requests: 0, failures: 0,
         error: false, hasFrame: false, liveOn: false, vidWatch: null, holdTimer: null, held: false, lastUrl: null,
       };
@@ -1234,7 +1288,7 @@
     /** How far (px) the cropped frame overflows the tile on each axis, from the front image's natural size. */
     _overflow(t) {
       const img = t.fader.current;
-      const W = t.el.clientWidth, H = t.el.clientHeight;
+      const W = t.rotor.clientWidth, H = t.rotor.clientHeight; // the picture box (turned when view_rotate applies)
       if (!img || !img.naturalWidth || !W || !H) return { x: 0, y: 0 };
       const k = Math.max(W / img.naturalWidth, H / img.naturalHeight);
       return { x: Math.max(0, img.naturalWidth * k - W), y: Math.max(0, img.naturalHeight * k - H) };
@@ -1244,8 +1298,9 @@
       t.el.style.setProperty('--gh-cam-pos', `${t.pos.x.toFixed(1)}% ${t.pos.y.toFixed(1)}%`);
       if (t.stream) {
         const img = t.fader.current;
-        const W = t.el.clientWidth, H = t.el.clientHeight;
-        const a = img && img.naturalWidth ? img.naturalWidth / img.naturalHeight : 16 / 9;
+        const W = t.rotor.clientWidth, H = t.rotor.clientHeight;
+        const nw = Number(t.el.style.getPropertyValue('--nw')), nh = Number(t.el.style.getPropertyValue('--nh'));
+        const a = nw && nh ? nw / nh : img && img.naturalWidth ? img.naturalWidth / img.naturalHeight : 16 / 9;
         if (W && H) {
           let w = W, hh = H;
           if (W / H < a) { hh = H; w = H * a; } else { w = W; hh = W / a; }
@@ -1298,6 +1353,7 @@
         this._applySound(t);
       });
       t.zpill.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') resetZoom(e); });
+      this._bindViewSwitch(t, t.vsw);
       if (zoomOn) {
         // the mouse wheel zooms too, but never traps page scrolling: a wheel that arrives while the page is still
         // scrolling (the tile slid under a still pointer) scrolls on until the mouse moves; at 1x, wheeling out scrolls the page
@@ -1513,6 +1569,14 @@
       t.live.hidden = offline || !!t.stream || !(t.hasFrame && streaming && st.state === 'recording');
       t.live.classList.toggle('rec', !!st && st.state === 'recording');
       t.live.lastChild.textContent = st && st.state === 'recording' ? 'REC' : 'LIVE';
+      this._renderViewSwitch(t);
+      const rot = this._rotOf(t);
+      if (rot !== t.rot) {
+        t.rot = rot;
+        this._applyRot(el, rot);
+        this._applyPos(t); // size the live video to the turned picture box
+        if (t.zm && t.zm.z > 1) this._setZoom(t, { z: 1, x: 0, y: 0 }); // the picture changed shape: start unzoomed
+      }
 
       if (offline) {
         if (!st) { t.offT.textContent = 'Not found'; }
@@ -1526,6 +1590,92 @@
       if (t.cam.tap_action === 'more-info') label += '. Show details';
       el.setAttribute('aria-label', label);
       this._renderAgo(t, Date.now());
+    }
+
+    /** Record a camera picture's real size: --nw/--nh always (used when turned), --arw/--arh too with aspect_ratio auto. */
+    _setNatural(el, w, hh) {
+      const s = el.style;
+      if (s.getPropertyValue('--nw') === String(w) && s.getPropertyValue('--nh') === String(hh)) return false;
+      s.setProperty('--nw', String(w));
+      s.setProperty('--nh', String(hh));
+      if (this._config.aspect.auto) { s.setProperty('--arw', String(w)); s.setProperty('--arh', String(hh)); }
+      return true;
+    }
+
+    _rotOf(t) {
+      const m = t.cam.view_rotate;
+      const st = m && this._hass && this._hass.states[t.cam.view_select];
+      return st && m[st.state] ? m[st.state] : 0; // follows what the camera reports, not a pending tap
+    }
+
+    _applyRot(el, deg) {
+      el.classList.toggle('rq', deg === 90 || deg === 270);
+      el.classList.toggle('r180', deg === 180);
+      if (deg === 90 || deg === 270) el.style.setProperty('--rot', `${deg === 90 ? 90 : -90}deg`);
+      else el.style.removeProperty('--rot');
+    }
+
+    _viewLabel(cam, opt) {
+      const m = cam.view_labels;
+      if (m && typeof m[opt] === 'string') return m[opt];
+      if (/^birds?[ _-]?eye$/i.test(opt)) return "Bird's eye";
+      const s = String(opt).replace(/[_-]+/g, ' ');
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    }
+
+    _renderViewSwitch(t, el) {
+      const id = t.cam.view_select;
+      if (!id) return;
+      if (!el) {
+        this._renderViewSwitch(t, t.vsw);
+        if (this._live && this._live.t === t && this._live.vsw) this._renderViewSwitch(t, this._live.vsw);
+        return;
+      }
+      const st = this._hass && this._hass.states[id];
+      const opts = st && Array.isArray(st.attributes && st.attributes.options) ? st.attributes.options : [];
+      const usable = !!st && st.state !== 'unavailable' && opts.length > 1;
+      el.hidden = !usable;
+      if (!usable) return;
+      if (t.vPending && st.state === t.vPending) t.vPending = null; // HA caught up with the tap
+      const cur = t.vPending || st.state;
+      const key = opts.join('\u0001');
+      if (key !== el.dataset.k) {
+        el.dataset.k = key;
+        el.replaceChildren(...opts.map((o) => h('span', { class: 'vo', role: 'button', tabindex: '0', 'data-opt': o, text: this._viewLabel(t.cam, o) })));
+      }
+      for (const b of el.children) {
+        const on = b.dataset.opt === cur;
+        b.classList.toggle('on', on);
+        b.classList.toggle('busy', on && !!t.vPending);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+
+    _bindViewSwitch(t, el) {
+      const pickView = (e) => {
+        const b = e.target.closest && e.target.closest('.vo');
+        if (!b) return;
+        e.stopPropagation(); e.preventDefault();
+        this._pickView(t, b.dataset.opt);
+      };
+      el.addEventListener('pointerdown', (e) => e.stopPropagation());
+      el.addEventListener('click', pickView);
+      el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') pickView(e); });
+    }
+
+    _pickView(t, opt) {
+      const id = t.cam.view_select;
+      const st = this._hass && this._hass.states[id];
+      if (!st || !opt || opt === (t.vPending || st.state)) return;
+      t.vPending = opt;
+      this._renderViewSwitch(t);
+      const domain = id.split('.')[0];
+      Promise.resolve(this._hass.callService(domain, 'select_option', { entity_id: id, option: opt })).catch(() => {
+        t.vPending = null; // the printer refused or HA errored: show the real state again
+        this._renderViewSwitch(t);
+      });
+      clearTimeout(t.vTimer);
+      t.vTimer = setTimeout(() => { if (t.vPending) { t.vPending = null; this._renderViewSwitch(t); } }, 15000);
     }
 
     _renderAgo(t, now) {
@@ -1571,9 +1721,11 @@
     /* --------------------------------------------------------- live view */
 
     _openLive(t) {
-      if (this._config.aspect.auto && this._dlg && t && t.el) {
-        const w = t.el.style.getPropertyValue('--arw'), hh = t.el.style.getPropertyValue('--arh');
-        if (w && hh) { this._dlg.style.setProperty('--arw', w); this._dlg.style.setProperty('--arh', hh); }
+      if (this._dlg && t && t.el) {
+        for (const k of this._config.aspect.auto ? ['--arw', '--arh', '--nw', '--nh'] : ['--nw', '--nh']) {
+          const v = t.el.style.getPropertyValue(k);
+          if (v) this._dlg.style.setProperty(k, v); else this._dlg.style.removeProperty(k);
+        }
       }
       if (!this._dlg) return;
       this._closeLive(true);
@@ -1587,14 +1739,17 @@
       const close = h('button', { class: 'round close', type: 'button', 'aria-label': 'Close live view' }, icon('mdi:close'));
       info.addEventListener('click', () => { const id = t.cam.entity; this._closeLive(); this._moreInfo(id); });
       close.addEventListener('click', () => this._closeLive());
-      const stage = h('div', { class: 'stage' });
+      const lrot = h('div', { class: 'rotor' });
+      const stage = h('div', { class: 'stage' }, [lrot]);
+      const vsw = t.cam.view_select ? h('span', { class: 'vsw sh-vsw', role: 'group', 'aria-label': 'Camera view', hidden: true }) : null;
+      if (vsw) this._bindViewSwitch(t, vsw);
       const sheet = h('div', { class: 'sheet', tabindex: '-1' }, [
-        h('div', { class: 'sh-head' }, [h('div', { class: 'sh-titles' }, [title, sub]), info, close]),
+        h('div', { class: 'sh-head' }, [h('div', { class: 'sh-titles' }, [title, sub]), vsw, info, close].filter(Boolean)),
         stage,
       ]);
       dlg.append(sheet);
 
-      const live = { t, pill, title, sub, badges, stage, stream: null, fader: null, timer: null };
+      const live = { t, pill, title, sub, badges, stage, vsw, stream: null, fader: null, timer: null };
       const Stream = customElements.get('ha-camera-stream');
       if (Stream) {
         const s = document.createElement('ha-camera-stream');
@@ -1605,12 +1760,19 @@
         s.allowExoPlayer = true;
         s.setAttribute('controls', '');
         s.setAttribute('muted', '');
-        stage.append(s);
+        lrot.append(s);
         live.stream = s;
+        // size the large view to the real video too (it may open before any snapshot loaded, e.g. from another card)
+        const findVid = (root) => { if (!root) return null; for (const x of root.querySelectorAll('*')) { if (x.tagName === 'VIDEO' && x.videoWidth) return x; if (x.shadowRoot) { const v = findVid(x.shadowRoot); if (v) return v; } } return null; };
+        live.sizeWatch = setInterval(() => {
+          if (this._live !== live) { clearInterval(live.sizeWatch); return; }
+          const v = findVid(s.shadowRoot || s);
+          if (v && v.videoHeight && this._setNatural(this._dlg, v.videoWidth, v.videoHeight)) this._setNatural(t.el, v.videoWidth, v.videoHeight);
+        }, 500);
       } else {
         // No HA stream element (e.g. outside Home Assistant): show quickly refreshing snapshots.
         const snap = h('div', { class: 'snap' });
-        stage.append(snap);
+        lrot.append(snap);
         live.fader = new Fader(snap);
         const cur = t.fader.current;
         if (cur && cur.src) live.fader.load(cur.src);
@@ -1650,6 +1812,9 @@
       L.sub.textContent = offline ? 'Camera is offline'
         : L.stream ? ['Live stream', brand].filter(Boolean).join(' · ')
           : `Snapshot · refreshes every ${LIVE_SNAPSHOT_MS / 1000}s`;
+      if (L.vsw) this._renderViewSwitch(L.t, L.vsw);
+      this._applyRot(L.stage, this._rotOf(L.t));
+      if (L.vsw && offline) L.vsw.hidden = true;
       L.badges.textContent = '';
       if (!offline) {
         for (const d of this._detections(L.t.cam)) {
@@ -1663,6 +1828,7 @@
       if (!L) return;
       this._live = null;
       clearTimeout(L.timer);
+      clearInterval(L.sizeWatch);
       if (L.fader) L.fader.cancel();
       const dlg = this._dlg;
       if (dlg) {
@@ -1674,7 +1840,17 @@
       if (!silent) {
         try { L.t.el.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
         this._setActive();
+        this.dispatchEvent(new CustomEvent('gh-live-closed', { detail: { entity: L.t.cam.entity } }));
       }
+    }
+
+    /** Open the large live view for one of this card's cameras (also used by other Glasshouse cards). */
+    openLive(entity) {
+      if (!this._built && this._hass) this.hass = this._hass;
+      const t = (this._tiles || []).find((x) => x.cam.entity === entity) || (this._tiles || [])[0];
+      if (!t) return false;
+      this._openLive(t);
+      return true;
     }
   }
 

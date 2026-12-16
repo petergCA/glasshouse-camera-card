@@ -443,6 +443,97 @@ function setup(config, opts) {
     ok(!c2.shadowRoot.querySelector('ha-card').classList.contains('hoverbar'), 'default: bar always shown');
   }
 
+  console.log('view switch (view_select)');
+  {
+    const { w, mock, card } = setup({ zoom: false, cameras: [{ entity: 'camera.front_door', view_select: 'select.printer_view' }] });
+    const t = card._tiles[0];
+    ok(t.vsw.hidden, 'hidden while the select entity is missing');
+    mock.current.states['select.printer_view'] = { entity_id: 'select.printer_view', state: 'unknown', attributes: {} }; // the mock only updates known ids
+    mock.setState('select.printer_view', 'main', { options: ['main', 'birdseye'] });
+    const opts = [...t.vsw.querySelectorAll('.vo')];
+    eq(opts.map((b) => b.textContent), ['Main', "Bird's eye"], 'one pill per option, readable labels');
+    ok(!t.vsw.hidden && opts[0].classList.contains('on'), 'current option highlighted');
+    const before = mock.calls.length;
+    const dlg = card.shadowRoot.querySelector('dialog');
+    opts[1].click();
+    eq(mock.calls.slice(before), [{ domain: 'select', service: 'select_option', data: { entity_id: 'select.printer_view', option: 'birdseye' } }], 'tap calls select.select_option');
+    ok(opts[1].classList.contains('on') && opts[1].classList.contains('busy'), 'tapped pill shows at once (pending)');
+    ok(!dlg.hasAttribute('open'), 'tapping the switch does not open the live view');
+    mock.setState('select.printer_view', 'birdseye', { options: ['main', 'birdseye'] });
+    ok(opts[1].classList.contains('on') && !opts[1].classList.contains('busy'), 'settles when HA reports the new option');
+    opts[1].click();
+    eq(mock.calls.length, before + 1, 'tapping the current option does nothing');
+    // the larger live view has the same switch, in sync with the tile
+    t.el.click();
+    ok(dlg.hasAttribute('open'), 'live view opens');
+    const lv = dlg.querySelector('.sh-vsw');
+    ok(lv && !lv.hidden, 'live view shows the switch');
+    const lopts = [...lv.querySelectorAll('.vo')];
+    ok(lopts[1].classList.contains('on'), 'live view switch shows the current option');
+    const n = mock.calls.length;
+    lopts[0].click();
+    eq(mock.calls.slice(n).map((c) => c.data.option), ['main'], 'tap in the live view calls select_option');
+    ok(lopts[0].classList.contains('on') && opts[0].classList.contains('on'), 'tile and live view switch move together');
+    ok(dlg.hasAttribute('open'), 'live view stays open after switching');
+    mock.setState('select.printer_view', 'main', { options: ['main', 'birdseye'] });
+    dlg.querySelector('.close').click();
+    const { card: c3 } = setup({ zoom: false, cameras: [{ entity: 'camera.front_door' }] });
+    c3._tiles[0].el.click();
+    ok(!c3.shadowRoot.querySelector('dialog .sh-vsw'), 'no view_select: no switch in the live view');
+    mock.setState('select.printer_view', 'unavailable', { options: ['main', 'birdseye'] });
+    ok(t.vsw.hidden, 'hidden while the select is unavailable');
+    const { card: c2 } = setup({ zoom: false, cameras: [{ entity: 'camera.front_door' }] });
+    ok(c2._tiles[0].vsw.hidden, 'no view_select: no switch');
+    let threw = false;
+    try { setup({ cameras: [{ entity: 'camera.front_door', view_select: 'sensor.x' }] }); } catch (e) { threw = true; }
+    ok(threw, 'view_select must be a select entity');
+  }
+
+  console.log('view rotation (view_rotate)');
+  {
+    const { mock, card } = setup({ zoom: false, cameras: [{ entity: 'camera.front_door', view_select: 'select.printer_view', view_rotate: { birdseye: -90 } }] });
+    const t = card._tiles[0];
+    mock.current.states['select.printer_view'] = { entity_id: 'select.printer_view', state: 'unknown', attributes: {} };
+    mock.setState('select.printer_view', 'main', { options: ['main', 'birdseye'] });
+    ok(!t.el.classList.contains('rq'), 'main: not rotated');
+    ok(t.rotor.parentNode === t.media && t.fader.imgs.every((i) => i.parentNode === t.rotor), 'frames live in the rotor, inside the zoom layer');
+    t.vsw.querySelectorAll('.vo')[1].click();
+    ok(!t.el.classList.contains('rq'), 'a pending tap does not rotate yet (waits for the camera)');
+    mock.setState('select.printer_view', 'birdseye');
+    ok(t.el.classList.contains('rq') && t.el.style.getPropertyValue('--rot') === '-90deg', "bird's eye: tile turned 90° counter-clockwise");
+    t.el.click();
+    const stage = card.shadowRoot.querySelector('dialog .stage');
+    ok(stage.classList.contains('rq') && stage.style.getPropertyValue('--rot') === '-90deg', 'live view rotated too');
+    mock.setState('select.printer_view', 'main');
+    ok(!t.el.classList.contains('rq') && !stage.classList.contains('rq'), 'back to main: rotation removed in both');
+    card.shadowRoot.querySelector('dialog .close').click();
+    let threw = false;
+    try { setup({ cameras: [{ entity: 'camera.front_door', view_select: 'select.x', view_rotate: { a: 45 } }] }); } catch (e) { threw = true; }
+    ok(threw, 'view_rotate only takes quarter turns');
+    // fixed aspect: main keeps the card's shape; a turned view uses the camera's real shape
+    const { mock: m2, card: c4 } = setup({ zoom: false, aspect_ratio: '16:10', cameras: [{ entity: 'camera.front_door', view_select: 'select.printer_view', view_rotate: { birdseye: 90 } }] });
+    const t4 = c4._tiles[0];
+    m2.current.states['select.printer_view'] = { entity_id: 'select.printer_view', state: 'unknown', attributes: {} };
+    m2.setState('select.printer_view', 'main', { options: ['main', 'birdseye'] });
+    c4._setNatural(t4.el, 1632, 1224);
+    ok(!t4.el.style.getPropertyValue('--arw') && t4.el.style.getPropertyValue('--nw') === '1632', 'fixed aspect: natural size noted, tile shape untouched');
+    m2.setState('select.printer_view', 'birdseye');
+    ok(t4.el.classList.contains('rq') && t4.el.style.getPropertyValue('--rot') === '90deg', 'clockwise quarter turn');
+    m2.setState('select.printer_view', 'main');
+    ok(!t4.el.classList.contains('rq'), 'back to main: card shape again');
+    const { card: c5 } = setup({ zoom: false, aspect_ratio: 'auto', cameras: [{ entity: 'camera.front_door' }] });
+    c5._setNatural(c5._tiles[0].el, 1680, 1080);
+    ok(c5._tiles[0].el.style.getPropertyValue('--arw') === '1680', 'auto aspect still follows the picture');
+    // other cards open the live view through openLive(); closing it announces gh-live-closed
+    const { card: c6 } = setup({ zoom: false, cameras: [{ entity: 'camera.front_door' }, { entity: 'camera.driveway' }] });
+    const d6 = c6.shadowRoot.querySelector('dialog');
+    let closed = null;
+    c6.addEventListener('gh-live-closed', (e) => { closed = e.detail.entity; });
+    ok(c6.openLive('camera.driveway') && d6.hasAttribute('open') && c6._live.t.cam.entity === 'camera.driveway', 'openLive opens the named camera');
+    d6.querySelector('.close').click();
+    eq(closed, 'camera.driveway', 'closing reports gh-live-closed');
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   windows.forEach((w) => w.close());
   process.exit(failed ? 1 : 0);
